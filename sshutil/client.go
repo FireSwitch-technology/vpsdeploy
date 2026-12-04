@@ -44,7 +44,11 @@ type Client struct {
 	user      string
 }
 
-// Connect establishes an authenticated SSH connection using key auth, SSH agent,
+// defaultSSHKeyNames are checked in ~/.ssh when no explicit ssh_key is loaded.
+var defaultSSHKeyNames = []string{"id_ed25519", "id_ecdsa", "id_rsa"}
+
+// Connect establishes an authenticated SSH connection using explicit ssh_key,
+// auto-discovered default keys (~/.ssh/id_ed25519, id_ecdsa, id_rsa), SSH agent,
 // explicit password, SSH_PASSWORD env var, or an interactive terminal prompt.
 func Connect(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.Host) == "" {
@@ -68,42 +72,10 @@ func Connect(cfg Config) (*Client, error) {
 		promptFn = DefaultPrompt
 	}
 
-	var authMethods []ssh.AuthMethod
-
-	// 1. Private key authentication (with ~/ expansion and passphrase prompt support)
-	if strings.TrimSpace(cfg.SSHKey) != "" {
-		keyPath, err := ExpandHome(cfg.SSHKey)
-		if err != nil {
-			return nil, fmt.Errorf("expand ssh_key %q: %w", cfg.SSHKey, err)
-		}
-		signer, err := loadPrivateKey(keyPath, promptFn)
-		if err != nil {
-			return nil, fmt.Errorf("load ssh_key %q: %w", keyPath, err)
-		}
-		authMethods = append(authMethods, ssh.PublicKeys(signer))
-	}
-
-	// 2. SSH agent if available
-	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
-		if conn, err := net.Dial("unix", sock); err == nil {
-			authMethods = append(authMethods, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
-		}
-	}
-
-	// 3. Explicit password or SSH_PASSWORD environment variable
-	password := cfg.SSHPassword
-	if password == "" {
-		password = os.Getenv("SSH_PASSWORD")
-	}
-	if password != "" {
-		authMethods = append(authMethods, ssh.Password(password))
-	} else if len(authMethods) == 0 {
-		// 4. Interactive hidden prompt when neither key nor password is configured
-		pw, err := promptFn(fmt.Sprintf("%s@%s's SSH password: ", cfg.User, cfg.Host))
-		if err != nil {
-			return nil, fmt.Errorf("read ssh password: %w", err)
-		}
-		authMethods = append(authMethods, ssh.Password(pw))
+	homeDir, _ := os.UserHomeDir()
+	authMethods, passwordTried, err := buildAuthMethods(cfg, promptFn, homeDir, os.Stderr)
+	if err != nil {
+		return nil, err
 	}
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
@@ -115,11 +87,11 @@ func Connect(cfg Config) (*Client, error) {
 	}
 
 	client, err := ssh.Dial("tcp", addr, sshCfg)
-	if err != nil && password == "" && strings.Contains(err.Error(), "unable to authenticate") {
+	if err != nil && !passwordTried && strings.Contains(err.Error(), "unable to authenticate") {
 		// Fallback to interactive password prompt if key/agent auth failed.
 		pw, pErr := promptFn(fmt.Sprintf("Key auth failed. %s@%s's SSH password: ", cfg.User, cfg.Host))
 		if pErr == nil && pw != "" {
-			sshCfg.Auth = append(authMethods, ssh.Password(pw))
+			sshCfg.Auth = passwordAuthMethods(pw)
 			client, err = ssh.Dial("tcp", addr, sshCfg)
 		}
 	}
@@ -131,6 +103,95 @@ func Connect(cfg Config) (*Client, error) {
 		sshClient: client,
 		user:      cfg.User,
 	}, nil
+}
+
+func buildAuthMethods(cfg Config, promptFn PromptFunc, homeDir string, warn io.Writer) ([]ssh.AuthMethod, bool, error) {
+	if warn == nil {
+		warn = io.Discard
+	}
+
+	var authMethods []ssh.AuthMethod
+	var signers []ssh.Signer
+
+	// 1. Explicit private key authentication (with ~/ expansion and passphrase prompt support).
+	// If the configured key path does not exist, warn and fall back to default keys / password auth.
+	if strings.TrimSpace(cfg.SSHKey) != "" {
+		keyPath, err := expandHomeWith(cfg.SSHKey, homeDir)
+		if err != nil {
+			return nil, false, fmt.Errorf("expand ssh_key %q: %w", cfg.SSHKey, err)
+		}
+		signer, err := loadPrivateKey(keyPath, promptFn)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(warn, "warning: ssh_key %q not found; falling back to default SSH keys / password auth\n", keyPath)
+			} else {
+				return nil, false, fmt.Errorf("load ssh_key %q: %w", keyPath, err)
+			}
+		} else {
+			signers = append(signers, signer)
+		}
+	}
+
+	// 2. Auto-discover standard unencrypted SSH keys in ~/.ssh when no explicit key was loaded.
+	if len(signers) == 0 && homeDir != "" {
+		for _, name := range defaultSSHKeyNames {
+			candidate := filepath.Join(homeDir, ".ssh", name)
+			keyBytes, err := os.ReadFile(candidate)
+			if err != nil {
+				continue
+			}
+			signer, err := ssh.ParsePrivateKey(keyBytes)
+			if err != nil {
+				continue
+			}
+			signers = append(signers, signer)
+		}
+	}
+
+	if len(signers) > 0 {
+		authMethods = append(authMethods, ssh.PublicKeys(signers...))
+	}
+
+	// 3. SSH agent if available
+	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+		if conn, err := net.Dial("unix", sock); err == nil {
+			authMethods = append(authMethods, ssh.PublicKeysCallback(agent.NewClient(conn).Signers))
+		}
+	}
+
+	// 4. Explicit password or SSH_PASSWORD environment variable
+	password := cfg.SSHPassword
+	if password == "" {
+		password = os.Getenv("SSH_PASSWORD")
+	}
+	passwordTried := false
+	if password != "" {
+		authMethods = append(authMethods, passwordAuthMethods(password)...)
+		passwordTried = true
+	} else if len(authMethods) == 0 {
+		// 5. Interactive hidden prompt when neither key nor password is configured
+		pw, err := promptFn(fmt.Sprintf("%s@%s's SSH password: ", cfg.User, cfg.Host))
+		if err != nil {
+			return nil, false, fmt.Errorf("read ssh password: %w", err)
+		}
+		authMethods = append(authMethods, passwordAuthMethods(pw)...)
+		passwordTried = true
+	}
+
+	return authMethods, passwordTried, nil
+}
+
+func passwordAuthMethods(pw string) []ssh.AuthMethod {
+	return []ssh.AuthMethod{
+		ssh.Password(pw),
+		ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			answers := make([]string, len(questions))
+			for i := range questions {
+				answers[i] = pw
+			}
+			return answers, nil
+		}),
+	}
 }
 
 // Close closes the underlying SSH connection.
@@ -295,6 +356,20 @@ func ExpandHome(p string) (string, error) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
+		}
+		return expandHomeWith(p, home)
+	}
+	return p, nil
+}
+
+func expandHomeWith(p, home string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		if home == "" {
+			var err error
+			home, err = os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
 		}
 		if p == "~" {
 			return home, nil

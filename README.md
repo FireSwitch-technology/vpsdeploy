@@ -223,7 +223,8 @@ When `migrations.mode` is `"sql"` and you run `vpsdeploy deploy` from Windows or
 
 ### Authentication Options
 `sshutil` resolves SSH credentials in order:
-1. `ssh_key` (with `~/` expansion and interactive passphrase prompt if encrypted)
-2. Running `SSH_AUTH_SOCK` agent
-3. `ssh_password` in `.deploy.yml` or `SSH_PASSWORD` environment variable
-4. Hidden interactive terminal prompt
+1. Explicit `ssh_key` (with `~/` expansion and interactive passphrase prompt if encrypted; if the file does not exist, warns and falls back)
+2. Auto-discovered default SSH keys (`~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, `~/.ssh/id_rsa`)
+3. Running `SSH_AUTH_SOCK` agent
+4. `ssh_password` in `.deploy.yml` or `SSH_PASSWORD` environment variable
+5. Hidden interactive terminal prompt (also used as fallback if key/agent authentication fails)

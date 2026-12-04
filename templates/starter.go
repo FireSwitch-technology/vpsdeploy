@@ -8,8 +8,8 @@ targets:
     host: "123.45.67.89"
     port: 22
     user: "root"
-    ssh_key: "~/.ssh/id_rsa"
-    # ssh_password: "" # optional fallback; prefer ssh_key, SSH_PASSWORD env var, or interactive prompt
+    # ssh_key: "~/.ssh/id_ed25519" # optional; if omitted, auto-discovers ~/.ssh/id_ed25519, id_ecdsa, id_rsa, SSH agent, or prompts for password
+    # ssh_password: "" # optional fallback; prefer SSH key, SSH_PASSWORD env var, or interactive prompt
     remote_bin_dir: "/opt/myapp/bin"
     remote_env_path: "/opt/myapp/.env"
     working_dir: "/opt/myapp"
@@ -47,7 +47,7 @@ targets:
     host: "123.45.67.89"
     port: 22
     user: "root"
-    ssh_key: "~/.ssh/id_rsa"
+    # ssh_key: "~/.ssh/id_ed25519" # optional; auto-discovers default keys or prompts for password
     remote_bin_dir: "/opt/myapp/dev/bin"
     remote_env_path: "/opt/myapp/dev/.env"
     working_dir: "/opt/myapp/dev"

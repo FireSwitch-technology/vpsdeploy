@@ -72,3 +72,19 @@ func TestRenderSystemdUnit_OmitsOptionalUser(t *testing.T) {
 		t.Errorf("expected User= to be omitted when empty, got:\n%s", rendered)
 	}
 }
+
+func TestStarterDeployConfig_ValidAndNoHardcodedSSHKey(t *testing.T) {
+	cfg, err := config.LoadFromBytes([]byte(StarterDeployConfig))
+	if err != nil {
+		t.Fatalf("LoadFromBytes(StarterDeployConfig) failed: %v", err)
+	}
+	for _, targetName := range []string{"production", "development"} {
+		target, err := cfg.Target(targetName)
+		if err != nil {
+			t.Fatalf("Target(%q) invalid: %v", targetName, err)
+		}
+		if target.SSHKey != "" {
+			t.Errorf("target %q: expected default StarterDeployConfig SSHKey to be empty, got %q", targetName, target.SSHKey)
+		}
+	}
+}
