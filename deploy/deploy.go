@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"unicode"
@@ -369,6 +370,8 @@ func uploadArtifacts(ctx context.Context, client *sshutil.Client, target *config
 	return nil
 }
 
+const vpsdeployModulePath = "github.com/FireSwitch-technology/vpsdeploy"
+
 func resolveLinuxVPSDeployBinary(ctx context.Context, target *config.Target) (string, bool, error) {
 	if target.VPSDeployBinary != "" {
 		if _, err := os.Stat(target.VPSDeployBinary); err != nil {
@@ -398,13 +401,146 @@ func resolveLinuxVPSDeployBinary(ctx context.Context, target *config.Target) (st
 	tmpPath := tmpFile.Name()
 	tmpFile.Close()
 
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", tmpPath, "github.com/FireSwitch-technology/vpsdeploy/cmd/vpsdeploy")
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	srcDir, modVer := findVPSDeploySourceDir(ctx)
+	if srcDir != "" {
+		cmd := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", tmpPath, "./cmd/vpsdeploy")
+		cmd.Dir = srcDir
+		cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err == nil {
+			return tmpPath, true, nil
+		} else {
+			os.Remove(tmpPath)
+			return "", false, fmt.Errorf("cross-compile vpsdeploy for linux/amd64 from %s (%w): %s", srcDir, err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	// Fallback: install versioned module into a temporary GOPATH (preserving GOMODCACHE)
+	// so cross-compilation works from any project directory without editing its go.mod.
+	tmpGoPath, err := os.MkdirTemp("", "vpsdeploy-gopath-*")
+	if err != nil {
+		os.Remove(tmpPath)
+		return "", false, err
+	}
+	defer os.RemoveAll(tmpGoPath)
+
+	ver := modVer
+	if ver == "" {
+		ver = "latest"
+	}
+	pkgSpec := vpsdeployModulePath + "/cmd/vpsdeploy@" + ver
+	env := append(os.Environ(),
+		"GOPATH="+tmpGoPath,
+		"GOBIN=",
+		"GOOS=linux",
+		"GOARCH=amd64",
+		"CGO_ENABLED=0",
+	)
+	if modCache := goEnv(ctx, "GOMODCACHE"); modCache != "" {
+		env = append(env, "GOMODCACHE="+modCache)
+	}
+
+	cmd := exec.CommandContext(ctx, "go", "install", pkgSpec)
+	cmd.Dir = tmpGoPath
+	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.Remove(tmpPath)
-		return "", false, fmt.Errorf("cross-compile vpsdeploy for linux/amd64 (%w): %s", err, strings.TrimSpace(string(out)))
+		return "", false, fmt.Errorf("cross-compile %s for linux/amd64 (%w): %s", pkgSpec, err, strings.TrimSpace(string(out)))
+	}
+
+	builtPath := filepath.Join(tmpGoPath, "bin", "linux_amd64", "vpsdeploy")
+	if err := copyFile(builtPath, tmpPath); err != nil {
+		os.Remove(tmpPath)
+		return "", false, fmt.Errorf("stage cross-compiled vpsdeploy binary: %w", err)
 	}
 	return tmpPath, true, nil
+}
+
+func findVPSDeploySourceDir(ctx context.Context) (string, string) {
+	var modVer string
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if info.Main.Path == vpsdeployModulePath && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			modVer = info.Main.Version
+		}
+		for _, dep := range info.Deps {
+			if dep.Path != vpsdeployModulePath {
+				continue
+			}
+			if dep.Replace != nil && dep.Replace.Path != "" {
+				if isVPSDeployModuleDir(dep.Replace.Path) {
+					return dep.Replace.Path, dep.Version
+				}
+			}
+			if modVer == "" && dep.Version != "" && dep.Version != "(devel)" {
+				modVer = dep.Version
+			}
+		}
+	}
+
+	if modVer != "" {
+		if modCache := goEnv(ctx, "GOMODCACHE"); modCache != "" {
+			candidate := filepath.Join(modCache, filepath.FromSlash(escapeModulePath(vpsdeployModulePath))+"@"+modVer)
+			if isVPSDeployModuleDir(candidate) {
+				return candidate, modVer
+			}
+		}
+	}
+
+	if _, file, _, ok := runtime.Caller(0); ok {
+		root := filepath.Dir(filepath.Dir(file))
+		if isVPSDeployModuleDir(root) {
+			return root, modVer
+		}
+	}
+
+	return "", modVer
+}
+
+func isVPSDeployModuleDir(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(data), "module "+vpsdeployModulePath)
+}
+
+func escapeModulePath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for _, r := range p {
+		if r >= 'A' && r <= 'Z' {
+			b.WriteByte('!')
+			b.WriteRune(r + ('a' - 'A'))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func goEnv(ctx context.Context, key string) string {
+	out, err := exec.CommandContext(ctx, "go", "env", key).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func runRemoteMigrations(ctx context.Context, client *sshutil.Client, target *config.Target, out, errOut io.Writer) error {
