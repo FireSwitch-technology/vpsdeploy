@@ -247,20 +247,23 @@ func checkPostgres(r Runner, pg config.PostgresConfig) (ComponentStatus, error) 
 		if err := validatePGIdentifier(pg.DBName); err != nil {
 			return st, fmt.Errorf("invalid postgres db_name: %w", err)
 		}
+		dbQuery := "SELECT 1 FROM pg_database WHERE datname='" + escapeSQLString(pg.DBName) + "'"
 		dbCheck := fmt.Sprintf(
-			`cd /tmp && PATH="$PATH:%s" sudo -u postgres psql -tAc %s 2>/dev/null || cd /tmp && su - postgres -c %s 2>/dev/null`,
+			`cd /tmp && export PATH="$PATH:%s" && if command -v sudo >/dev/null 2>&1; then sudo -u postgres psql -X -tAc %s; else su -s /bin/sh postgres -c %s; fi`,
 			defaultRemotePATH,
-			sshutil.ShellQuote("SELECT 1 FROM pg_database WHERE datname='"+pg.DBName+"'"),
-			sshutil.ShellQuote("psql -tAc \"SELECT 1 FROM pg_database WHERE datname='"+pg.DBName+"'\""),
+			sshutil.ShellQuote(dbQuery),
+			sshutil.ShellQuote(`psql -X -tAc "`+dbQuery+`"`),
 		)
 		out, dbErr := r.Run("sh -c " + sshutil.ShellQuote(dbCheck))
-		if dbErr != nil && isTransportError(dbErr) {
-			return st, fmt.Errorf("check postgres db %q: %w", pg.DBName, dbErr)
-		}
-		if strings.TrimSpace(out) == "1" {
+		if dbErr != nil {
+			if isTransportError(dbErr) {
+				return st, fmt.Errorf("check postgres db %q: %w", pg.DBName, dbErr)
+			}
+			details = append(details, fmt.Sprintf("db=error (%v)", dbErr))
+		} else if strings.TrimSpace(out) == "1" {
 			details = append(details, "db=ok")
 		} else {
-			details = append(details, "db=missing")
+			details = append(details, fmt.Sprintf("db=missing (%s)", pg.DBName))
 		}
 	} else if st.Running {
 		details = append(details, "db=ok")
@@ -405,7 +408,7 @@ func BuildPostgresSetupCommand(pg config.PostgresConfig) (string, error) {
 	}
 
 	var script strings.Builder
-	script.WriteString("set -e\n")
+	script.WriteString("set -e\ncd /tmp\n")
 
 	if pg.DBUser != "" {
 		if pg.DBPassword != "" {
@@ -430,7 +433,7 @@ func BuildPostgresSetupCommand(pg config.PostgresConfig) (string, error) {
 			ownerClause = fmt.Sprintf(` OWNER "%s"`, pg.DBUser)
 		}
 		createDBCmd := fmt.Sprintf(
-			`if [ "$(sudo -u postgres psql -tAc %s)" != "1" ]; then sudo -u postgres psql -v ON_ERROR_STOP=1 -c %s; fi`,
+			`if [ "$(sudo -u postgres psql -X -tAc %s)" != "1" ]; then sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c %s; fi`,
 			sshutil.ShellQuote(fmt.Sprintf("SELECT 1 FROM pg_database WHERE datname='%s'", escapeSQLString(pg.DBName))),
 			sshutil.ShellQuote(fmt.Sprintf(`CREATE DATABASE "%s"%s;`, pg.DBName, ownerClause)),
 		)

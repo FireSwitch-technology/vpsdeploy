@@ -239,3 +239,37 @@ func TestCheck_MarksRunningServiceInstalledViaPgrep(t *testing.T) {
 		t.Fatalf("expected Redis installed & running via pgrep fallback, got %+v (AllHealthy=%v)", res.Redis, res.AllHealthy)
 	}
 }
+
+func TestCheck_SurfacesPostgresDBQueryError(t *testing.T) {
+	runner := &mockRunner{
+		handler: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "psql --version"):
+				return "psql (PostgreSQL) 12.22", nil
+			case strings.Contains(cmd, "systemctl is-active --quiet postgresql"):
+				return "active", nil
+			case strings.Contains(cmd, "SELECT 1 FROM pg_database"):
+				return "", errors.New("psql: FATAL: Peer authentication failed")
+			default:
+				return "", nil
+			}
+		},
+	}
+
+	res, err := Check(runner, config.InfraConfig{
+		Distro: "ubuntu",
+		Postgres: config.PostgresConfig{
+			Enabled: true,
+			DBName:  "zofu_live",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if res.AllHealthy {
+		t.Fatalf("expected AllHealthy=false on db query error")
+	}
+	if !strings.Contains(res.Postgres.Details, "db=error") || !strings.Contains(res.Postgres.Details, "Peer authentication failed") {
+		t.Fatalf("expected db=error with details, got %q", res.Postgres.Details)
+	}
+}
