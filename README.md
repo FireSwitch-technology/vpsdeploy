@@ -1,0 +1,229 @@
+# vpsdeploy
+
+`vpsdeploy` is a standalone, reusable native Linux VPS deployment & infrastructure CLI tool (and Go library) that compiles, bootstraps, configures, migrates, and deploys almost any project (Go, Node.js, Python, Rust, or static/binary services) to a Linux VPS over SSH/SCP as native `systemd` services—without requiring Docker.
+
+## Features
+
+- **Zero Docker overhead:** Native Linux `systemd` units with journald logging, restart policies, and environment file isolation.
+- **Universal `.deploy.yml` configuration:** Zero project-specific hardcoding; supports compiled binaries (`Go`, `Rust`) and interpreted/runtime apps (`Node.js`, `Python`).
+- **Concurrent multi-environment isolation:** Deploy `production` and `development` targets on the same VPS without stopping or clobbering sibling environments.
+- **Resilient infrastructure bootstrapping:** Checks and provisions PostgreSQL, Redis, Nginx, Caddy, and custom OS packages on Ubuntu/Debian (`apt-get`) and CentOS/RHEL/Rocky (`dnf`/`yum`). Existing PostgreSQL installations are automatically preserved.
+- **Built-in SQL migrations (`golang-migrate/v4`):** Supports both explicit `NNN_name.up.sql`/`NNN_name.down.sql` pairs and plain `NNN_name.sql` files, plus external migration commands (`npx prisma migrate deploy`, `alembic upgrade head`, etc.).
+- **Library-ready packages:** Core packages (`config`, `sshutil`, `templates`, `infra`, `migrate`, `deploy`) live at the module root for reuse in custom Go tooling (including `//go:embed` `fs.FS` migration injection).
+
+---
+
+## Installation
+
+### Global CLI
+
+```bash
+go install github.com/FireSwitch-technology/vpsdeploy/cmd/vpsdeploy@latest
+```
+
+Or build from source:
+
+```bash
+git clone https://github.com/FireSwitch-technology/vpsdeploy.git
+cd vpsdeploy
+go build -o vpsdeploy ./cmd/vpsdeploy
+```
+
+### As a Go Library
+
+```bash
+go get github.com/FireSwitch-technology/vpsdeploy
+```
+
+Example embedding SQL migrations with `migrate.Run`:
+
+```go
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"log"
+
+	"github.com/FireSwitch-technology/vpsdeploy/migrate"
+)
+
+//go:embed migrations/*.sql
+var embeddedMigrations embed.FS
+
+func main() {
+	sub, err := fs.Sub(embeddedMigrations, "migrations")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := migrate.Run(migrate.Options{
+		Direction: migrate.Up,
+		FS:        sub,
+		EnvFile:   ".env.production",
+	}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+---
+
+## Quick Start
+
+1. Initialize starter config files in your project root:
+
+```bash
+vpsdeploy init
+```
+
+This creates `.deploy.yml` and `.env.production.example`.
+
+2. Edit `.deploy.yml` for your VPS host, services, and infrastructure (see [`.deploy.yml.example`](./.deploy.yml.example)).
+
+3. Check or bootstrap remote infrastructure:
+
+```bash
+vpsdeploy infra production --check
+vpsdeploy infra production
+```
+
+4. Build and deploy:
+
+```bash
+vpsdeploy deploy production --build
+```
+
+5. Inspect logs or control services:
+
+```bash
+vpsdeploy service status production
+vpsdeploy service logs production api --lines 100
+vpsdeploy service restart production worker
+```
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `vpsdeploy init [--force]` | Generate starter `.deploy.yml` and `.env.production.example` |
+| `vpsdeploy deploy <target> [--build] [--config .deploy.yml]` | Build, check/bootstrap infra, stop target units, upload artifacts, run migrations, install/start systemd units |
+| `vpsdeploy infra <target> [--check] [--config .deploy.yml]` | Inspect or bootstrap VPS infrastructure |
+| `vpsdeploy migrate <up\|down\|status> [--dir ./migrations] [--env .env] [--steps N]` | Run built-in SQL migrations against PostgreSQL |
+| `vpsdeploy service <status\|logs\|restart\|stop> <target> [service] [--lines 100]` | Inspect or control deployed systemd services |
+
+---
+
+## Non-Go Examples
+
+### Node.js / TypeScript (with Prisma)
+
+Set `upload: false` (or omit `local_artifact`) when deploying code via Git pull, tarball, or pre-synced `working_dir`, or set `local_artifact` to upload a bundled single file:
+
+```yaml
+project: "node-api"
+
+targets:
+  production:
+    host: "123.45.67.89"
+    user: "deploy"
+    ssh_key: "~/.ssh/id_ed25519"
+    remote_bin_dir: "/opt/node-api/bin"
+    remote_env_path: "/opt/node-api/.env"
+    working_dir: "/opt/node-api"
+    env_file: ".env.production"
+    infra:
+      distro: "ubuntu"
+      postgres:
+        enabled: true
+        version: "16"
+        db_name: "node_api_prod"
+        db_user: "node_api"
+      redis: true
+      packages: ["nodejs", "npm"]
+    migrations:
+      mode: "command"
+      command: "npx prisma migrate deploy"
+    services:
+      api:
+        unit: "node-api"
+        upload: false
+        build_cmd: "npm run build"
+        exec_start: "/usr/bin/node /opt/node-api/dist/server.js"
+        user: "www-data"
+```
+
+### Python (FastAPI / Uvicorn with Alembic)
+
+```yaml
+project: "py-service"
+
+targets:
+  production:
+    host: "123.45.67.89"
+    user: "ubuntu"
+    ssh_key: "~/.ssh/id_ed25519"
+    remote_bin_dir: "/opt/py-service/bin"
+    remote_env_path: "/opt/py-service/.env"
+    working_dir: "/opt/py-service"
+    env_file: ".env.production"
+    infra:
+      distro: "debian"
+      postgres:
+        enabled: true
+        db_name: "py_service"
+        db_user: "py_service"
+      nginx: true
+      packages: ["python3-venv"]
+    migrations:
+      mode: "command"
+      command: "/opt/py-service/venv/bin/alembic upgrade head"
+    services:
+      web:
+        unit: "py-service-web"
+        upload: false
+        exec_start: "/opt/py-service/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000"
+```
+
+### Rust
+
+```yaml
+services:
+  api:
+    unit: "rust-api"
+    local_artifact: "./target/x86_64-unknown-linux-musl/release/rust-api"
+    build_cmd: "cargo build --release --target x86_64-unknown-linux-musl"
+    exec_start: "/opt/rust-api/bin/rust-api"
+```
+
+---
+
+## Troubleshooting
+
+### PostgreSQL Version & `pgcrypto` Extension
+- **Existing PostgreSQL version is preserved:** If PostgreSQL (e.g. `14` or `15`) is already installed on the VPS, `vpsdeploy infra` and auto-bootstrap keep and start the existing version instead of forcing a reinstall of `infra.postgres.version`.
+- **`gen_random_uuid()` on PostgreSQL < 13:** `vpsdeploy` automatically runs `CREATE EXTENSION IF NOT EXISTS pgcrypto;` on your target `db_name` so `gen_random_uuid()` works reliably on both PostgreSQL `< 13` and `13+`.
+- **SQL migration filenames:** Both `001_init.up.sql` / `001_init.down.sql` and plain `001_init.sql` files are supported automatically by `vpsdeploy migrate`.
+
+### Concurrent `production` and `development` on the Same VPS
+Give each target distinct:
+- `working_dir` (e.g. `/opt/myapp` vs `/opt/myapp/dev`)
+- `remote_bin_dir` (e.g. `/opt/myapp/bin` vs `/opt/myapp/dev/bin`)
+- `remote_env_path` (e.g. `/opt/myapp/.env` vs `/opt/myapp/dev/.env`)
+- `infra.postgres.db_name` (e.g. `myapp_live` vs `myapp_dev`)
+- `services.<name>.unit` (e.g. `myapp-api` vs `myapp-api-dev`)
+
+During `vpsdeploy deploy development`, only the `development` systemd units are stopped and restarted; `production` units remain untouched.
+
+### Deploying SQL Migrations from Windows or macOS
+When `migrations.mode` is `"sql"` and you run `vpsdeploy deploy` from Windows or macOS, `vpsdeploy` needs a Linux `vpsdeploy` binary to upload to `remote_bin_dir`:
+- If you run inside a Go environment with `vpsdeploy` available, it automatically cross-compiles `GOOS=linux GOARCH=amd64 CGO_ENABLED=0`.
+- Otherwise, set `vpsdeploy_binary: "./bin/vpsdeploy-linux-amd64"` on the target in `.deploy.yml` or place `vpsdeploy-linux-amd64` next to your local `vpsdeploy` executable.
+
+### Authentication Options
+`sshutil` resolves SSH credentials in order:
+1. `ssh_key` (with `~/` expansion and interactive passphrase prompt if encrypted)
+2. Running `SSH_AUTH_SOCK` agent
+3. `ssh_password` in `.deploy.yml` or `SSH_PASSWORD` environment variable
+4. Hidden interactive terminal prompt
