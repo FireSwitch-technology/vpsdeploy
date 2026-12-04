@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -38,7 +38,7 @@ func TestRunInit(t *testing.T) {
 	}
 
 	var out, errOut bytes.Buffer
-	if err := run([]string{"init"}, &out, &errOut); err != nil {
+	if err := Run([]string{"init"}, &out, &errOut); err != nil {
 		t.Fatalf("run init failed: %v", err)
 	}
 
@@ -53,7 +53,7 @@ func TestRunInit(t *testing.T) {
 	}
 
 	// Second run without --force should fail cleanly.
-	if err := run([]string{"init"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "already exists") {
+	if err := Run([]string{"init"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("expected already exists error on second init, got %v", err)
 	}
 }

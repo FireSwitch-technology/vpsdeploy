@@ -18,7 +18,7 @@
 ### Global CLI
 
 ```bash
-go install github.com/FireSwitch-technology/vpsdeploy/cmd/vpsdeploy@latest
+go install github.com/FireSwitch-technology/vpsdeploy@latest
 ```
 
 Or build from source:
@@ -26,7 +26,7 @@ Or build from source:
 ```bash
 git clone https://github.com/FireSwitch-technology/vpsdeploy.git
 cd vpsdeploy
-go build -o vpsdeploy ./cmd/vpsdeploy
+go build -o vpsdeploy .
 ```
 
 ### As a Go Library
