@@ -1,6 +1,6 @@
 # vpsdeploy
 
-`vpsdeploy` is a standalone, reusable native Linux VPS deployment & infrastructure CLI tool (and Go library) that compiles, bootstraps, configures, migrates, and deploys almost any project (Go, Node.js, Python, Rust, or static/binary services) to a Linux VPS over SSH/SCP as native `systemd` services—without requiring Docker.
+`vpsdeploy` is a standalone, reusable native Linux VPS deployment & infrastructure CLI tool (and Go library) built by FireSwitch Technologies Ltd, that compiles, bootstraps, configures, migrates, and deploys almost any project (Go, Node.js, Python, Rust, or static/binary services) to a Linux VPS over SSH/SCP as native `systemd` services—without requiring Docker.
 
 ## Features
 

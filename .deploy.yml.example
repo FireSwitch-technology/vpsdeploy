@@ -1,0 +1,67 @@
+project: "myapp"
+
+targets:
+  production:
+    host: "123.45.67.89"
+    port: 22
+    user: "root"
+    ssh_key: "~/.ssh/id_rsa"
+    # ssh_password: "" # optional fallback; prefer ssh_key, SSH_PASSWORD env var, or interactive prompt
+    remote_bin_dir: "/opt/myapp/bin"
+    remote_env_path: "/opt/myapp/.env"
+    working_dir: "/opt/myapp"
+    env_file: ".env.production"
+    infra:
+      distro: "ubuntu" # ubuntu | debian | centos | rhel | rocky
+      postgres:
+        enabled: true
+        version: "16" # used only if PostgreSQL is missing; existing VPS version is preserved
+        db_name: "myapp_live"
+        db_user: "myapp"
+        db_password: "" # optional; set here or manage in .env
+      redis: true
+      nginx: false
+      caddy: false
+      packages: []
+    migrations:
+      mode: "sql" # sql | command | none
+      dir: "./migrations"
+      command: ""
+    services:
+      api:
+        unit: "myapp-api"
+        local_artifact: "./bin/myapp-api"
+        build_cmd: "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ./bin/myapp-api ./cmd/api"
+        exec_start: "/opt/myapp/bin/myapp-api"
+      worker:
+        unit: "myapp-worker"
+        local_artifact: "./bin/myapp-worker"
+        build_cmd: "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ./bin/myapp-worker ./cmd/worker"
+        exec_start: "/opt/myapp/bin/myapp-worker -mode=daemon"
+
+  development:
+    host: "123.45.67.89"
+    port: 22
+    user: "root"
+    ssh_key: "~/.ssh/id_rsa"
+    remote_bin_dir: "/opt/myapp/dev/bin"
+    remote_env_path: "/opt/myapp/dev/.env"
+    working_dir: "/opt/myapp/dev"
+    env_file: ".env.development"
+    infra:
+      distro: "ubuntu"
+      postgres:
+        enabled: true
+        version: "16"
+        db_name: "myapp_dev"
+        db_user: "myapp"
+      redis: true
+    migrations:
+      mode: "sql"
+      dir: "./migrations"
+    services:
+      api:
+        unit: "myapp-api-dev"
+        local_artifact: "./bin/myapp-api-dev"
+        build_cmd: "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ./bin/myapp-api-dev ./cmd/api"
+        exec_start: "/opt/myapp/dev/bin/myapp-api-dev"
