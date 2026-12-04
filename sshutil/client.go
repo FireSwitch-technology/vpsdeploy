@@ -207,7 +207,8 @@ func (c *Client) User() string {
 	return c.user
 }
 
-// Run executes a remote shell command and returns combined stdout/stderr output.
+// Run executes a remote shell command and returns trimmed stdout.
+// If the command fails, any stdout/stderr output is included in the returned error.
 func (c *Client) Run(cmd string) (string, error) {
 	session, err := c.sshClient.NewSession()
 	if err != nil {
@@ -215,18 +216,27 @@ func (c *Client) Run(cmd string) (string, error) {
 	}
 	defer session.Close()
 
-	var combined bytes.Buffer
-	session.Stdout = &combined
-	session.Stderr = &combined
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
 
 	if err := session.Run(cmd); err != nil {
-		out := strings.TrimSpace(combined.String())
-		if out != "" {
-			return out, fmt.Errorf("remote command failed (%w): %s", err, out)
+		outStr := strings.TrimSpace(stdout.String())
+		errStr := strings.TrimSpace(stderr.String())
+		detail := errStr
+		if outStr != "" {
+			if detail != "" {
+				detail = outStr + "\n" + detail
+			} else {
+				detail = outStr
+			}
 		}
-		return "", fmt.Errorf("remote command failed: %w", err)
+		if detail != "" {
+			return outStr, fmt.Errorf("remote command failed (%w): %s", err, detail)
+		}
+		return outStr, fmt.Errorf("remote command failed: %w", err)
 	}
-	return strings.TrimSpace(combined.String()), nil
+	return strings.TrimSpace(stdout.String()), nil
 }
 
 // RunStreaming executes a remote command and streams stdout and stderr to the given writers.

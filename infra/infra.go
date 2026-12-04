@@ -1,14 +1,18 @@
 package infra
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"regexp"
 	"strings"
 
 	"github.com/FireSwitch-technology/vpsdeploy/config"
 	"github.com/FireSwitch-technology/vpsdeploy/sshutil"
 )
+
+const defaultRemotePATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // Runner executes shell commands on the target VPS (implemented by *sshutil.Client).
 type Runner interface {
@@ -57,7 +61,10 @@ func Check(r Runner, cfg config.InfraConfig) (*CheckResult, error) {
 	}
 
 	if cfg.Redis {
-		st := checkServiceComponent(r, "redis", "redis-server", "redis-server", "redis")
+		st, err := checkServiceComponent(r, "redis", "redis-server", "redis-server", "redis")
+		if err != nil {
+			return nil, err
+		}
 		res.Redis = st
 		if !st.Installed || !st.Running {
 			res.AllHealthy = false
@@ -65,7 +72,10 @@ func Check(r Runner, cfg config.InfraConfig) (*CheckResult, error) {
 	}
 
 	if cfg.Nginx {
-		st := checkServiceComponent(r, "nginx", "nginx", "nginx")
+		st, err := checkServiceComponent(r, "nginx", "nginx", "nginx")
+		if err != nil {
+			return nil, err
+		}
 		res.Nginx = st
 		if !st.Installed || !st.Running {
 			res.AllHealthy = false
@@ -73,7 +83,10 @@ func Check(r Runner, cfg config.InfraConfig) (*CheckResult, error) {
 	}
 
 	if cfg.Caddy {
-		st := checkServiceComponent(r, "caddy", "caddy", "caddy")
+		st, err := checkServiceComponent(r, "caddy", "caddy", "caddy")
+		if err != nil {
+			return nil, err
+		}
 		res.Caddy = st
 		if !st.Installed || !st.Running {
 			res.AllHealthy = false
@@ -85,7 +98,10 @@ func Check(r Runner, cfg config.InfraConfig) (*CheckResult, error) {
 		if pkg == "" {
 			continue
 		}
-		st := checkPackage(r, res.Distro, pkg)
+		st, err := checkPackage(r, res.Distro, pkg)
+		if err != nil {
+			return nil, err
+		}
 		res.Packages = append(res.Packages, st)
 		if !st.Installed {
 			res.AllHealthy = false
@@ -107,7 +123,10 @@ func Bootstrap(r Runner, cfg config.InfraConfig, out io.Writer) error {
 	var servicesToStart []string
 
 	if cfg.Redis {
-		st := checkServiceComponent(r, "redis", "redis-server", "redis-server", "redis")
+		st, err := checkServiceComponent(r, "redis", "redis-server", "redis-server", "redis")
+		if err != nil {
+			return err
+		}
 		if !st.Installed {
 			if isDebianFamily(distro) {
 				pkgsToInstall = append(pkgsToInstall, "redis-server")
@@ -126,7 +145,10 @@ func Bootstrap(r Runner, cfg config.InfraConfig, out io.Writer) error {
 	}
 
 	if cfg.Nginx {
-		st := checkServiceComponent(r, "nginx", "nginx", "nginx")
+		st, err := checkServiceComponent(r, "nginx", "nginx", "nginx")
+		if err != nil {
+			return err
+		}
 		if !st.Installed {
 			pkgsToInstall = append(pkgsToInstall, "nginx")
 			servicesToStart = append(servicesToStart, "nginx")
@@ -136,7 +158,10 @@ func Bootstrap(r Runner, cfg config.InfraConfig, out io.Writer) error {
 	}
 
 	if cfg.Caddy {
-		st := checkServiceComponent(r, "caddy", "caddy", "caddy")
+		st, err := checkServiceComponent(r, "caddy", "caddy", "caddy")
+		if err != nil {
+			return err
+		}
 		if !st.Installed {
 			pkgsToInstall = append(pkgsToInstall, "caddy")
 			servicesToStart = append(servicesToStart, "caddy")
@@ -150,7 +175,11 @@ func Bootstrap(r Runner, cfg config.InfraConfig, out io.Writer) error {
 		if pkg == "" {
 			continue
 		}
-		if !checkPackage(r, distro, pkg).Installed {
+		st, err := checkPackage(r, distro, pkg)
+		if err != nil {
+			return err
+		}
+		if !st.Installed {
 			pkgsToInstall = append(pkgsToInstall, pkg)
 		}
 	}
@@ -185,9 +214,17 @@ func checkPostgres(r Runner, pg config.PostgresConfig) (ComponentStatus, error) 
 		Enabled: true,
 	}
 
-	// Check installation via psql, pg_lsclusters, or /etc/postgresql.
-	installOut, err := r.Run("sh -c 'if command -v psql >/dev/null 2>&1; then psql --version; elif command -v pg_lsclusters >/dev/null 2>&1 && [ -n \"$(pg_lsclusters -h)\" ]; then echo installed; fi'")
-	if err == nil && strings.TrimSpace(installOut) != "" {
+	// Check installation via psql, pg_lsclusters, standard postgres binary paths, or running process.
+	installCmd := `sh -c 'PATH="$PATH:` + defaultRemotePATH + `"; if command -v psql >/dev/null 2>&1; then psql --version; elif command -v pg_lsclusters >/dev/null 2>&1 && [ -n "$(pg_lsclusters -h 2>/dev/null)" ]; then echo installed; elif ls /usr/lib/postgresql/*/bin/postgres /usr/pgsql-*/bin/postgres >/dev/null 2>&1; then echo installed; elif pgrep -x postgres >/dev/null 2>&1; then echo installed; fi'`
+	installOut, err := r.Run(installCmd)
+	if err != nil {
+		if isTransportError(err) {
+			return st, fmt.Errorf("check postgres: %w", err)
+		}
+		st.Details = fmt.Sprintf("check error: %v", err)
+		return st, nil
+	}
+	if strings.TrimSpace(installOut) != "" {
 		st.Installed = true
 		st.Version = strings.TrimSpace(installOut)
 	}
@@ -197,10 +234,13 @@ func checkPostgres(r Runner, pg config.PostgresConfig) (ComponentStatus, error) 
 		return st, nil
 	}
 
-	// Check active service / pg_isready.
-	readyCmd := "sh -c 'if systemctl is-active --quiet postgresql 2>/dev/null || pg_isready -q 2>/dev/null; then echo active; fi'"
-	readyOut, _ := r.Run(readyCmd)
-	st.Running = strings.TrimSpace(readyOut) == "active"
+	// Check active service, versioned cluster unit, pg_isready, or running postgres process.
+	readyCmd := `sh -c 'PATH="$PATH:` + defaultRemotePATH + `"; if systemctl is-active --quiet postgresql 2>/dev/null || systemctl is-active --quiet "postgresql@*" 2>/dev/null || pg_isready -q 2>/dev/null || pgrep -x postgres >/dev/null 2>&1; then echo active; fi'`
+	readyOut, readyErr := r.Run(readyCmd)
+	if readyErr != nil && isTransportError(readyErr) {
+		return st, fmt.Errorf("check postgres status: %w", readyErr)
+	}
+	st.Running = strings.Contains(strings.TrimSpace(readyOut), "active")
 
 	var details []string
 	if st.Running && pg.DBName != "" {
@@ -208,11 +248,15 @@ func checkPostgres(r Runner, pg config.PostgresConfig) (ComponentStatus, error) 
 			return st, fmt.Errorf("invalid postgres db_name: %w", err)
 		}
 		dbCheck := fmt.Sprintf(
-			"sudo -u postgres psql -tAc %s 2>/dev/null || su - postgres -c %s 2>/dev/null",
+			`cd /tmp && PATH="$PATH:%s" sudo -u postgres psql -tAc %s 2>/dev/null || cd /tmp && su - postgres -c %s 2>/dev/null`,
+			defaultRemotePATH,
 			sshutil.ShellQuote("SELECT 1 FROM pg_database WHERE datname='"+pg.DBName+"'"),
 			sshutil.ShellQuote("psql -tAc \"SELECT 1 FROM pg_database WHERE datname='"+pg.DBName+"'\""),
 		)
-		out, _ := r.Run("sh -c " + sshutil.ShellQuote(dbCheck))
+		out, dbErr := r.Run("sh -c " + sshutil.ShellQuote(dbCheck))
+		if dbErr != nil && isTransportError(dbErr) {
+			return st, fmt.Errorf("check postgres db %q: %w", pg.DBName, dbErr)
+		}
 		if strings.TrimSpace(out) == "1" {
 			details = append(details, "db=ok")
 		} else {
@@ -402,26 +446,44 @@ func BuildPostgresSetupCommand(pg config.PostgresConfig) (string, error) {
 	return "sudo sh -c " + sshutil.ShellQuote(script.String()), nil
 }
 
-func checkServiceComponent(r Runner, name, binary string, systemdUnits ...string) ComponentStatus {
+func checkServiceComponent(r Runner, name, binary string, systemdUnits ...string) (ComponentStatus, error) {
 	st := ComponentStatus{
 		Name:    name,
 		Enabled: true,
 	}
-	out, err := r.Run(fmt.Sprintf("command -v %s", sshutil.ShellQuote(binary)))
+	out, err := r.Run(fmt.Sprintf(`PATH="$PATH:%s" command -v %s`, defaultRemotePATH, sshutil.ShellQuote(binary)))
+	if err != nil && isTransportError(err) {
+		return st, fmt.Errorf("check %s: %w", name, err)
+	}
 	if err == nil && strings.TrimSpace(out) != "" {
 		st.Installed = true
 	}
 	for _, u := range systemdUnits {
-		actOut, actErr := r.Run(fmt.Sprintf("systemctl is-active %s", sshutil.ShellQuote(u)))
+		actOut, actErr := r.Run(fmt.Sprintf(`PATH="$PATH:%s" systemctl is-active %s`, defaultRemotePATH, sshutil.ShellQuote(u)))
+		if actErr != nil && isTransportError(actErr) {
+			return st, fmt.Errorf("check %s unit %s: %w", name, u, actErr)
+		}
 		if actErr == nil && strings.TrimSpace(actOut) == "active" {
 			st.Running = true
 			break
 		}
 	}
-	return st
+	if !st.Running {
+		pgrepOut, pgrepErr := r.Run(fmt.Sprintf(`PATH="$PATH:%s" pgrep -x %s >/dev/null 2>&1 && echo active`, defaultRemotePATH, sshutil.ShellQuote(binary)))
+		if pgrepErr != nil && isTransportError(pgrepErr) {
+			return st, fmt.Errorf("check %s process: %w", name, pgrepErr)
+		}
+		if pgrepErr == nil && strings.TrimSpace(pgrepOut) == "active" {
+			st.Running = true
+		}
+	}
+	if st.Running {
+		st.Installed = true
+	}
+	return st, nil
 }
 
-func checkPackage(r Runner, distro, pkg string) ComponentStatus {
+func checkPackage(r Runner, distro, pkg string) (ComponentStatus, error) {
 	st := ComponentStatus{
 		Name:    pkg,
 		Enabled: true,
@@ -433,11 +495,29 @@ func checkPackage(r Runner, distro, pkg string) ComponentStatus {
 		cmd = fmt.Sprintf("rpm -q %s >/dev/null 2>&1 && echo installed", sshutil.ShellQuote(pkg))
 	}
 	out, err := r.Run("sh -c " + sshutil.ShellQuote(cmd))
+	if err != nil && isTransportError(err) {
+		return st, fmt.Errorf("check package %s: %w", pkg, err)
+	}
 	if err == nil && strings.TrimSpace(out) == "installed" {
 		st.Installed = true
 		st.Running = true
 	}
-	return st
+	return st, nil
+}
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "new ssh session:") || strings.Contains(msg, "without exit status")
 }
 
 func normalizeDistro(d string) string {

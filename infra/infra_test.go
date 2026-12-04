@@ -192,3 +192,50 @@ func TestCheck_ReportsUnhealthyWhenDBMissing(t *testing.T) {
 		t.Fatalf("expected Postgres installed & running, got %+v", res.Postgres)
 	}
 }
+
+func TestCheck_SurfacesSSHTransportError(t *testing.T) {
+	runner := &mockRunner{
+		handler: func(cmd string) (string, error) {
+			return "", errors.New("new ssh session: EOF")
+		},
+	}
+
+	_, err := Check(runner, config.InfraConfig{
+		Distro: "ubuntu",
+		Postgres: config.PostgresConfig{
+			Enabled: true,
+		},
+		Redis: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "new ssh session") {
+		t.Fatalf("expected transport error to be returned, got %v", err)
+	}
+}
+
+func TestCheck_MarksRunningServiceInstalledViaPgrep(t *testing.T) {
+	runner := &mockRunner{
+		handler: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "command -v 'redis-server'"):
+				return "", errors.New("exit status 1")
+			case strings.Contains(cmd, "systemctl is-active"):
+				return "", errors.New("exit status 3")
+			case strings.Contains(cmd, "pgrep -x 'redis-server'"):
+				return "active", nil
+			default:
+				return "", nil
+			}
+		},
+	}
+
+	res, err := Check(runner, config.InfraConfig{
+		Distro: "ubuntu",
+		Redis:  true,
+	})
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if !res.Redis.Installed || !res.Redis.Running || !res.AllHealthy {
+		t.Fatalf("expected Redis installed & running via pgrep fallback, got %+v (AllHealthy=%v)", res.Redis, res.AllHealthy)
+	}
+}
