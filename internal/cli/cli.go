@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/FireSwitch-technology/vpsdeploy/config"
@@ -19,7 +20,7 @@ import (
 )
 
 // Version is printed by `vpsdeploy version` and may be overridden via ldflags.
-var Version = "dev"
+var Version = "0.1.4"
 
 // Run executes the vpsdeploy CLI with the given arguments and output writers.
 func Run(args []string, out, errOut io.Writer) error {
@@ -45,7 +46,7 @@ func Run(args []string, out, errOut io.Writer) error {
 	case "infra":
 		return runInfra(rest, out)
 	case "migrate":
-		return runMigrate(rest, out)
+		return runMigrate(rest, out, errOut)
 	case "service":
 		return runService(rest, out, errOut)
 	default:
@@ -64,7 +65,8 @@ Commands:
   init                                        Generate starter .deploy.yml and .env.production.example
   deploy <target> [--build] [--config path]   Build, bootstrap infra, migrate, and deploy systemd services
   infra <target> [--check] [--config path]    Check or bootstrap VPS infrastructure (Postgres, Redis, etc.)
-  migrate <up|down|status> [flags]            Run built-in SQL database migrations (--dir, --env, --steps)
+  migrate <up|down|status|force> [version] [flags]
+                                              Run SQL migrations locally or remotely (--target, --dir, --env, --steps)
   service <status|logs|restart|stop> <target> [service] [--lines 100] [--config path]
                                               Inspect or control deployed systemd services
   version                                     Print CLI version`)
@@ -210,20 +212,48 @@ func printInfraStatus(out io.Writer, res *infra.CheckResult) {
 	}
 }
 
-func runMigrate(args []string, out io.Writer) error {
+func runMigrate(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	dir := fs.String("dir", "./migrations", "path to SQL migrations directory")
 	envFile := fs.String("env", ".env", "path to .env file")
 	dbURL := fs.String("database-url", "", "explicit Postgres connection URL (overrides --env)")
 	steps := fs.Int("steps", 0, "number of migrations to apply or roll back")
+	targetName := fs.String("target", "", "run migration remotely on a .deploy.yml target over SSH")
+	cfgPath := fs.String("config", config.DefaultConfigFilename, "path to .deploy.yml (used with --target)")
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 {
-		return errors.New("usage: vpsdeploy migrate <up|down|status> [--dir ./migrations] [--env .env]")
+		return errors.New("usage: vpsdeploy migrate <up|down|status|force> [version] [--target <env>] [--dir ./migrations] [--env .env]")
 	}
 	dirAction := migrate.Direction(strings.ToLower(pos[0]))
+
+	var forceVer *int
+	if dirAction == migrate.Force {
+		if len(pos) < 2 {
+			return errors.New("usage: vpsdeploy migrate force <version> [--target <env>] [--env .env] (use -1 to reset)")
+		}
+		v, err := strconv.Atoi(pos[1])
+		if err != nil {
+			return fmt.Errorf("invalid force version %q: must be an integer (e.g. 1, 0, or -1)", pos[1])
+		}
+		forceVer = &v
+	}
+
+	if strings.TrimSpace(*targetName) != "" {
+		cfg, _, err := loadConfig(*cfgPath)
+		if err != nil {
+			return err
+		}
+		return deploy.RunRemoteMigrate(context.Background(), cfg, *targetName, deploy.RemoteMigrateOptions{
+			Direction:    string(dirAction),
+			Steps:        *steps,
+			ForceVersion: forceVer,
+			Out:          out,
+			ErrOut:       errOut,
+		})
+	}
 
 	resolvedEnv := *envFile
 	if resolvedEnv == ".env" {
@@ -233,12 +263,13 @@ func runMigrate(args []string, out io.Writer) error {
 	}
 
 	return migrate.Run(migrate.Options{
-		Direction:   dirAction,
-		Dir:         *dir,
-		EnvFile:     resolvedEnv,
-		DatabaseURL: *dbURL,
-		Steps:       *steps,
-		Out:         out,
+		Direction:    dirAction,
+		Dir:          *dir,
+		EnvFile:      resolvedEnv,
+		DatabaseURL:  *dbURL,
+		Steps:        *steps,
+		ForceVersion: forceVer,
+		Out:          out,
 	})
 }
 
@@ -307,7 +338,7 @@ func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 			posArgs = append(posArgs, args[i+1:]...)
 			break
 		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
+		if !strings.HasPrefix(arg, "-") || arg == "-" || isNegativeNumber(arg) {
 			posArgs = append(posArgs, arg)
 			continue
 		}
@@ -333,4 +364,16 @@ func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 	posArgs = append(posArgs, fs.Args()...)
 	return posArgs, nil
+}
+
+func isNegativeNumber(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

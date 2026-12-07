@@ -28,17 +28,19 @@ const (
 	Up     Direction = "up"
 	Down   Direction = "down"
 	Status Direction = "status"
+	Force  Direction = "force"
 )
 
 // Options configures a database migration run.
 type Options struct {
-	Direction   Direction
-	Dir         string
-	FS          fs.FS // Optional embedded or custom fs.FS; overrides Dir if non-nil.
-	EnvFile     string
-	DatabaseURL string
-	Steps       int
-	Out         io.Writer
+	Direction    Direction
+	Dir          string
+	FS           fs.FS // Optional embedded or custom fs.FS; overrides Dir if non-nil.
+	EnvFile      string
+	DatabaseURL  string
+	Steps        int
+	ForceVersion *int // Target version for Direction == Force (-1 resets to nil version).
+	Out          io.Writer
 }
 
 // MigrationInfo describes a discovered migration file version and name.
@@ -54,12 +56,31 @@ var (
 	plainMigRe    = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
 )
 
-// Run executes database migrations ("up", "down", or "status") using golang-migrate.
+// Run executes database migrations ("up", "down", "status", or "force") using golang-migrate.
 func Run(opts Options) error {
 	out := opts.Out
 	if out == nil {
 		out = os.Stdout
 	}
+
+	switch opts.Direction {
+	case Up, Down, Status:
+	case Force:
+		if opts.ForceVersion == nil {
+			return errors.New("migrate force: version is required (use -1 to reset or >= 0 to set version)")
+		}
+		if *opts.ForceVersion < -1 {
+			return fmt.Errorf("migrate force: invalid version %d (must be >= -1)", *opts.ForceVersion)
+		}
+	default:
+		return fmt.Errorf("unknown migration direction %q (expected up, down, status, or force)", opts.Direction)
+	}
+
+	var (
+		adapted fs.FS
+		infos   []MigrationInfo
+		err     error
+	)
 
 	srcFS := opts.FS
 	if srcFS == nil {
@@ -67,19 +88,25 @@ func Run(opts Options) error {
 		if dir == "" {
 			dir = "./migrations"
 		}
-		info, err := os.Stat(dir)
-		if err != nil {
-			return fmt.Errorf("migrations directory %q: %w", dir, err)
-		}
-		if !info.IsDir() {
+		info, statErr := os.Stat(dir)
+		if statErr != nil {
+			if opts.Direction == Force {
+				adapted = newMemFS(nil)
+			} else {
+				return fmt.Errorf("migrations directory %q: %w", dir, statErr)
+			}
+		} else if !info.IsDir() {
 			return fmt.Errorf("%q is not a directory", dir)
+		} else {
+			srcFS = os.DirFS(dir)
 		}
-		srcFS = os.DirFS(dir)
 	}
 
-	adapted, infos, err := AdaptFS(srcFS)
-	if err != nil {
-		return fmt.Errorf("prepare migrations: %w", err)
+	if adapted == nil {
+		adapted, infos, err = AdaptFS(srcFS)
+		if err != nil {
+			return fmt.Errorf("prepare migrations: %w", err)
+		}
 	}
 
 	dbURL, err := ResolveDatabaseURL(opts.EnvFile, opts.DatabaseURL)
@@ -159,8 +186,19 @@ func Run(opts Options) error {
 		}
 		return nil
 
+	case Force:
+		if err := m.Force(*opts.ForceVersion); err != nil {
+			return fmt.Errorf("migrate force %d: %w", *opts.ForceVersion, err)
+		}
+		if *opts.ForceVersion == -1 {
+			fmt.Fprintln(out, "Migrations forced to nil version (schema_migrations cleared; dirty: false).")
+		} else {
+			fmt.Fprintf(out, "Migrations forced to version %d (dirty: false).\n", *opts.ForceVersion)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unknown migration direction %q (expected up, down, or status)", opts.Direction)
+		return fmt.Errorf("unknown migration direction %q (expected up, down, status, or force)", opts.Direction)
 	}
 }
 

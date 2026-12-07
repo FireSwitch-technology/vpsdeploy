@@ -105,3 +105,28 @@ func TestResolveDatabaseURL(t *testing.T) {
 		t.Fatalf("got %q", gotURL)
 	}
 }
+
+func TestRun_ForceValidation(t *testing.T) {
+	if err := Run(Options{Direction: Force}); err == nil || !strings.Contains(err.Error(), "version is required") {
+		t.Fatalf("expected missing version error, got %v", err)
+	}
+
+	negTwo := -2
+	if err := Run(Options{Direction: Force, ForceVersion: &negTwo}); err == nil || !strings.Contains(err.Error(), "invalid version") {
+		t.Fatalf("expected invalid version error for -2, got %v", err)
+	}
+
+	// Verify Force does not fail on missing migrations dir (should proceed to DB URL resolution).
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DB_USER", "")
+	t.Setenv("DB_NAME", "")
+	v1 := 1
+	err := Run(Options{
+		Direction:    Force,
+		Dir:          filepath.Join(t.TempDir(), "does-not-exist"),
+		ForceVersion: &v1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "database connection missing") {
+		t.Fatalf("expected DB connection error (not missing dir error), got %v", err)
+	}
+}

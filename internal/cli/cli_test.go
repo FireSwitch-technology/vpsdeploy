@@ -57,3 +57,29 @@ func TestRunInit(t *testing.T) {
 		t.Fatalf("expected already exists error on second init, got %v", err)
 	}
 }
+
+func TestParseInterleaved_NegativeNumberPositional(t *testing.T) {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	target := fs.String("target", "", "")
+
+	pos, err := parseInterleaved(fs, []string{"force", "-1", "--target", "development"})
+	if err != nil {
+		t.Fatalf("parseInterleaved failed: %v", err)
+	}
+	if *target != "development" {
+		t.Fatalf("target = %q, want development", *target)
+	}
+	if len(pos) != 2 || pos[0] != "force" || pos[1] != "-1" {
+		t.Fatalf("pos = %v, want [force -1]", pos)
+	}
+}
+
+func TestRunMigrate_ForceArgValidation(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := Run([]string{"migrate", "force"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "usage: vpsdeploy migrate force") {
+		t.Fatalf("expected usage error when version omitted, got %v", err)
+	}
+	if err := Run([]string{"migrate", "force", "abc"}, &out, &errOut); err == nil || !strings.Contains(err.Error(), "invalid force version") {
+		t.Fatalf("expected invalid force version error, got %v", err)
+	}
+}

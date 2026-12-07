@@ -83,3 +83,35 @@ func TestResolveLinuxVPSDeployBinary_FromUnrelatedDir(t *testing.T) {
 		t.Fatalf("expected Linux ELF binary, got header %x", data[:min(4, len(data))])
 	}
 }
+
+func TestBuildRemoteMigrateCommand(t *testing.T) {
+	target := &config.Target{
+		WorkingDir:    "/opt/valsign/dev",
+		RemoteEnvPath: "/opt/valsign/dev/.env.development",
+	}
+
+	v1 := 1
+	cmdForce := buildRemoteMigrateCommand("root", target, "/opt/valsign/dev/bin/vpsdeploy", "/opt/valsign/dev/migrations", "force", RemoteMigrateOptions{
+		ForceVersion: &v1,
+	})
+	wantForce := "cd '/opt/valsign/dev' && '/opt/valsign/dev/bin/vpsdeploy' migrate force 1 --env '/opt/valsign/dev/.env.development'"
+	if cmdForce != wantForce {
+		t.Errorf("cmdForce =\n  %q\nwant:\n  %q", cmdForce, wantForce)
+	}
+
+	vNeg := -1
+	cmdReset := buildRemoteMigrateCommand("root", target, "/opt/valsign/dev/bin/vpsdeploy", "/opt/valsign/dev/migrations", "force", RemoteMigrateOptions{
+		ForceVersion: &vNeg,
+	})
+	wantReset := "cd '/opt/valsign/dev' && '/opt/valsign/dev/bin/vpsdeploy' migrate force -1 --env '/opt/valsign/dev/.env.development'"
+	if cmdReset != wantReset {
+		t.Errorf("cmdReset =\n  %q\nwant:\n  %q", cmdReset, wantReset)
+	}
+
+	cmdUp := buildRemoteMigrateCommand("deploy", target, "/opt/valsign/dev/bin/vpsdeploy", "/opt/valsign/dev/migrations", "up", RemoteMigrateOptions{
+		Steps: 2,
+	})
+	if !bytes.Contains([]byte(cmdUp), []byte("migrate up --dir")) || !bytes.Contains([]byte(cmdUp), []byte("--steps 2")) || !bytes.Contains([]byte(cmdUp), []byte("sudo sh -c")) {
+		t.Errorf("unexpected cmdUp: %q", cmdUp)
+	}
+}
