@@ -101,6 +101,15 @@ vpsdeploy service logs production api --lines 100
 vpsdeploy service restart production worker
 ```
 
+6. Inspect, apply, or repair SQL migrations remotely (using `--target`):
+
+```bash
+vpsdeploy migrate status --target production
+vpsdeploy migrate up --target production
+vpsdeploy migrate down --target production --steps 1
+vpsdeploy migrate force 1 --target production   # clear dirty state at version 1 (or -1 to reset)
+```
+
 ---
 
 ## CLI Reference
@@ -217,9 +226,34 @@ Give each target distinct:
 During `vpsdeploy deploy development`, only the `development` systemd units are stopped and restarted; `production` units remain untouched.
 
 ### Deploying SQL Migrations from Windows or macOS
-When `migrations.mode` is `"sql"` and you run `vpsdeploy deploy` from Windows or macOS, `vpsdeploy` needs a Linux `vpsdeploy` binary to upload to `remote_bin_dir`:
-- If you run inside a Go environment with `vpsdeploy` available, it automatically cross-compiles `GOOS=linux GOARCH=amd64 CGO_ENABLED=0`.
-- Otherwise, set `vpsdeploy_binary: "./bin/vpsdeploy-linux-amd64"` on the target in `.deploy.yml` or place `vpsdeploy-linux-amd64` next to your local `vpsdeploy` executable.
+When `migrations.mode` is `"sql"` and you run `vpsdeploy deploy` or `vpsdeploy migrate ... --target <env>` from Windows or macOS, `vpsdeploy` needs a Linux `vpsdeploy` binary to upload to `remote_bin_dir`:
+- `vpsdeploy` automatically cross-compiles `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` from its cached module source (`GOMODCACHE` or local checkout), so it works from **any** project directory (Go or non-Go) without adding `vpsdeploy` to that project's `go.mod`.
+- Optionally, you can skip cross-compilation by setting `vpsdeploy_binary: "./bin/vpsdeploy-linux-amd64"` on the target in `.deploy.yml` or placing `vpsdeploy-linux-amd64` next to your local `vpsdeploy` executable.
+
+### Dirty Database Migration State (`Dirty database version N`)
+If a SQL migration fails partway through, `golang-migrate` marks `schema_migrations` as `dirty = true` and blocks further migrations until resolved:
+
+1. Inspect the remote migration state:
+   ```bash
+   vpsdeploy migrate status --target development
+   ```
+2. Clear the dirty flag:
+   - If migration `N` is **already applied** in the database and you want to proceed to `N+1`:
+     ```bash
+     vpsdeploy migrate force <N> --target development
+     ```
+   - If migration `1` failed before completing and should **re-run from scratch** (clean up any partial objects first or use `IF NOT EXISTS`):
+     ```bash
+     vpsdeploy migrate force -1 --target development
+     ```
+     *(For a later migration `N > 1` that should re-run, force version `N-1`.)*
+3. Re-run migrations and deploy:
+   ```bash
+   vpsdeploy migrate up --target development
+   vpsdeploy deploy development --build
+   ```
+
+> **Tip:** If your application binary runs its own database migrations internally on startup, omit the `migrations:` block or set `migrations.mode: "none"` in `.deploy.yml`.
 
 ### Authentication Options
 `sshutil` resolves SSH credentials in order:
