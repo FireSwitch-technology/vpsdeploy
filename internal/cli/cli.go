@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
@@ -20,7 +21,16 @@ import (
 )
 
 // Version is printed by `vpsdeploy version` and may be overridden via ldflags.
-var Version = "0.1.4"
+var Version = "0.1.5"
+
+func resolvedVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := info.Main.Version; v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return Version
+}
 
 // Run executes the vpsdeploy CLI with the given arguments and output writers.
 func Run(args []string, out, errOut io.Writer) error {
@@ -37,7 +47,7 @@ func Run(args []string, out, errOut io.Writer) error {
 		printUsage(out)
 		return nil
 	case "version", "-v", "--version":
-		fmt.Fprintf(out, "vpsdeploy %s\n", Version)
+		fmt.Fprintf(out, "vpsdeploy %s\n", resolvedVersion())
 		return nil
 	case "init":
 		return runInit(rest, out)
