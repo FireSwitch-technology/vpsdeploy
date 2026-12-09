@@ -47,6 +47,8 @@ func TestRenderSystemdUnit(t *testing.T) {
 		"StandardError=journal",
 		"SyslogIdentifier=myapp-api",
 		"TimeoutStopSec=30s",
+		"KillMode=control-group",
+		"SendSIGKILL=yes",
 		"WantedBy=multi-user.target",
 	}
 

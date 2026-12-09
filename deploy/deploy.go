@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/FireSwitch-technology/vpsdeploy/config"
@@ -107,7 +109,7 @@ func Run(ctx context.Context, cfg *config.Config, targetName string, opts Option
 		}
 	}
 
-	// 6. Isolated stop of services belonging only to this target
+	// 6. Isolated stop of services belonging only to this target (plus surgical orphan cleanup)
 	fmt.Fprintf(out, "==> Stopping existing %s services...\n", target.Name)
 	for _, name := range target.ServiceNames() {
 		svc := target.Services[name]
@@ -115,6 +117,20 @@ func Run(ctx context.Context, cfg *config.Config, targetName string, opts Option
 		stopCmd := sshutil.SudoWrap(client.User(), fmt.Sprintf("systemctl stop %s || true", sshutil.ShellQuote(svc.Unit)))
 		if _, err := client.Run(stopCmd); err != nil {
 			return fmt.Errorf("stop unit %s: %w", svc.Unit, err)
+		}
+
+		// For uploaded service binaries, terminate any orphaned process still holding
+		// this exact binary path (including " (deleted)" from an earlier overwrite).
+		if svc.ShouldUpload() {
+			remoteBinPath := path.Join(target.RemoteBinDir, filepath.Base(svc.LocalArtifact))
+			cleanupCmd := buildOrphanCleanupCommand(client.User(), remoteBinPath)
+			cleanupOut, err := client.Run(cleanupCmd)
+			if err != nil {
+				return fmt.Errorf("clean orphaned processes for %s (%s): %w", svc.Unit, remoteBinPath, err)
+			}
+			if pids := parseOrphanCleanupOutput(cleanupOut); pids != "" {
+				fmt.Fprintf(out, "  -> terminated orphaned process(es) for %s: %s\n", remoteBinPath, pids)
+			}
 		}
 	}
 
@@ -152,17 +168,152 @@ func Run(ctx context.Context, cfg *config.Config, targetName string, opts Option
 		svc := target.Services[name]
 		fmt.Fprintf(out, "  -> enabling and starting %s\n", svc.Unit)
 		startCmd := sshutil.SudoWrap(client.User(), fmt.Sprintf(
-			"systemctl enable %s && systemctl start %s",
+			"systemctl reset-failed %s 2>/dev/null || true; systemctl enable %s && systemctl start %s",
+			sshutil.ShellQuote(svc.Unit),
 			sshutil.ShellQuote(svc.Unit),
 			sshutil.ShellQuote(svc.Unit),
 		))
 		if _, err := client.Run(startCmd); err != nil {
+			dumpUnitDiagnostics(client, svc.Unit, errOut)
 			return fmt.Errorf("start unit %s: %w", svc.Unit, err)
 		}
 	}
 
+	// 10. Post-start verification to catch immediate startup failures (e.g. port in use, bad env)
+	if err := verifyServicesRunning(ctx, client, target, out, errOut); err != nil {
+		return err
+	}
+
 	fmt.Fprintf(out, "==> Deployment to %s completed successfully!\n", target.Name)
 	return nil
+}
+
+func buildOrphanCleanupCommand(user, remoteBinPath string) string {
+	script := fmt.Sprintf(`TARGET=%s
+PIDS=""
+for p in /proc/[0-9]*; do
+  pid="${p#/proc/}"
+  exe="$(readlink "$p/exe" 2>/dev/null || true)"
+  if [ "$exe" = "$TARGET" ] || [ "$exe" = "$TARGET (deleted)" ]; then
+    PIDS="$PIDS $pid"
+  fi
+done
+if [ -n "$PIDS" ]; then
+  echo "orphans:$PIDS"
+  kill -TERM $PIDS 2>/dev/null || true
+  i=0
+  ALIVE=""
+  while [ $i -lt 5 ]; do
+    ALIVE=""
+    for pid in $PIDS; do
+      if kill -0 "$pid" 2>/dev/null; then
+        ALIVE="$ALIVE $pid"
+      fi
+    done
+    if [ -z "$ALIVE" ]; then
+      break
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  if [ -n "$ALIVE" ]; then
+    kill -KILL $ALIVE 2>/dev/null || true
+    sleep 1
+  fi
+fi`, sshutil.ShellQuote(remoteBinPath))
+	if strings.TrimSpace(user) == "" || user == "root" {
+		return "sh -c " + sshutil.ShellQuote(script)
+	}
+	return "sudo sh -c " + sshutil.ShellQuote(script)
+}
+
+func parseOrphanCleanupOutput(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "orphans:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "orphans:"))
+		}
+	}
+	return ""
+}
+
+func verifyServicesRunning(ctx context.Context, client *sshutil.Client, target *config.Target, out, errOut io.Writer) error {
+	fmt.Fprintf(out, "==> Verifying %s services are running...\n", target.Name)
+	select {
+	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	for _, name := range target.ServiceNames() {
+		svc := target.Services[name]
+		showCmd := sshutil.SudoWrap(client.User(), fmt.Sprintf(
+			"systemctl show --property=ActiveState,SubState,MainPID,NRestarts %s",
+			sshutil.ShellQuote(svc.Unit),
+		))
+		raw, err := client.Run(showCmd)
+		if err != nil {
+			dumpUnitDiagnostics(client, svc.Unit, errOut)
+			return fmt.Errorf("verify unit %s: %w", svc.Unit, err)
+		}
+
+		props := parseSystemdShow(raw)
+		if err := validateServiceHealth(svc.Name, svc.Unit, props); err != nil {
+			dumpUnitDiagnostics(client, svc.Unit, errOut)
+			return err
+		}
+
+		pid := props["MainPID"]
+		if svc.ShouldUpload() && pid != "" && pid != "0" {
+			exeOut, exeErr := client.Run(sshutil.SudoWrap(client.User(), fmt.Sprintf("readlink /proc/%s/exe 2>/dev/null || true", sshutil.ShellQuote(pid))))
+			if exeErr == nil && strings.HasSuffix(strings.TrimSpace(exeOut), " (deleted)") {
+				dumpUnitDiagnostics(client, svc.Unit, errOut)
+				return fmt.Errorf("service %s (%s) pid %s is still executing a deleted binary (%s)", svc.Name, svc.Unit, pid, strings.TrimSpace(exeOut))
+			}
+		}
+
+		fmt.Fprintf(out, "  -> %s (%s) is active (running, pid=%s)\n", svc.Name, svc.Unit, pid)
+	}
+	return nil
+}
+
+func parseSystemdShow(raw string) map[string]string {
+	props := make(map[string]string)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return props
+}
+
+func validateServiceHealth(name, unit string, props map[string]string) error {
+	active := props["ActiveState"]
+	sub := props["SubState"]
+	restartsStr := props["NRestarts"]
+	restarts, _ := strconv.Atoi(restartsStr)
+
+	if active != "active" || sub != "running" {
+		return fmt.Errorf("service %s (%s) is not running after start (ActiveState=%s, SubState=%s, NRestarts=%s)", name, unit, active, sub, restartsStr)
+	}
+	if restarts > 0 {
+		return fmt.Errorf("service %s (%s) restarted during startup (NRestarts=%d); check logs for startup errors or port conflicts", name, unit, restarts)
+	}
+	return nil
+}
+
+func dumpUnitDiagnostics(client *sshutil.Client, unit string, errOut io.Writer) {
+	fmt.Fprintf(errOut, "\n==> Diagnostics for %s:\n", unit)
+	statusCmd := sshutil.SudoWrap(client.User(), fmt.Sprintf("systemctl status %s --no-pager || true", sshutil.ShellQuote(unit)))
+	_ = client.RunStreaming(statusCmd, errOut, errOut)
+	logsCmd := sshutil.SudoWrap(client.User(), fmt.Sprintf("journalctl -u %s -n 30 --no-pager || true", sshutil.ShellQuote(unit)))
+	_ = client.RunStreaming(logsCmd, errOut, errOut)
 }
 
 func buildServices(ctx context.Context, target *config.Target, out io.Writer) error {

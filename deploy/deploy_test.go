@@ -115,3 +115,51 @@ func TestBuildRemoteMigrateCommand(t *testing.T) {
 		t.Errorf("unexpected cmdUp: %q", cmdUp)
 	}
 }
+
+func TestBuildOrphanCleanupCommandAndParse(t *testing.T) {
+	rootCmd := buildOrphanCleanupCommand("root", "/opt/valsign/dev/bin/api-dev")
+	if !bytes.HasPrefix([]byte(rootCmd), []byte("sh -c ")) {
+		t.Errorf("expected sh -c for root, got %q", rootCmd)
+	}
+	if !bytes.Contains([]byte(rootCmd), []byte("/opt/valsign/dev/bin/api-dev")) || !bytes.Contains([]byte(rootCmd), []byte("(deleted)")) {
+		t.Errorf("expected binary path and (deleted) match in cleanup command: %q", rootCmd)
+	}
+
+	sudoCmd := buildOrphanCleanupCommand("deploy", "/opt/valsign/dev/bin/api-dev")
+	if !bytes.HasPrefix([]byte(sudoCmd), []byte("sudo sh -c ")) {
+		t.Errorf("expected sudo sh -c for non-root, got %q", sudoCmd)
+	}
+
+	if got := parseOrphanCleanupOutput("orphans: 1234 5678\n"); got != "1234 5678" {
+		t.Errorf("parseOrphanCleanupOutput = %q, want %q", got, "1234 5678")
+	}
+	if got := parseOrphanCleanupOutput(""); got != "" {
+		t.Errorf("parseOrphanCleanupOutput empty = %q, want empty", got)
+	}
+}
+
+func TestParseSystemdShowAndValidateServiceHealth(t *testing.T) {
+	healthyRaw := "ActiveState=active\nSubState=running\nMainPID=4242\nNRestarts=0\n"
+	props := parseSystemdShow(healthyRaw)
+	if props["MainPID"] != "4242" {
+		t.Fatalf("MainPID = %q, want 4242", props["MainPID"])
+	}
+	if err := validateServiceHealth("api", "myapp-api", props); err != nil {
+		t.Fatalf("expected healthy service to pass, got %v", err)
+	}
+
+	crashLoop := parseSystemdShow("ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=1\n")
+	if err := validateServiceHealth("api", "myapp-api", crashLoop); err == nil {
+		t.Fatal("expected crash-looping service to fail validation")
+	}
+
+	restarted := parseSystemdShow("ActiveState=active\nSubState=running\nMainPID=9999\nNRestarts=2\n")
+	if err := validateServiceHealth("api", "myapp-api", restarted); err == nil {
+		t.Fatal("expected service with NRestarts>0 to fail validation")
+	}
+
+	failed := parseSystemdShow("ActiveState=failed\nSubState=failed\nMainPID=0\nNRestarts=0\n")
+	if err := validateServiceHealth("api", "myapp-api", failed); err == nil {
+		t.Fatal("expected failed service to fail validation")
+	}
+}

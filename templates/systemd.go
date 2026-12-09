@@ -27,6 +27,8 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier={{ .SyslogIdentifier }}
 TimeoutStopSec={{ .TimeoutStopSec }}
+KillMode=control-group
+SendSIGKILL=yes
 
 [Install]
 WantedBy=multi-user.target

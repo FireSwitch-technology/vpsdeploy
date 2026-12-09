@@ -117,7 +117,7 @@ vpsdeploy migrate force 1 --target production   # clear dirty state at version 1
 | Command | Description |
 | --- | --- |
 | `vpsdeploy init [--force]` | Generate starter `.deploy.yml` and `.env.production.example` |
-| `vpsdeploy deploy <target> [--build] [--config .deploy.yml]` | Build, check/bootstrap infra, stop target units, upload artifacts, run migrations, install/start systemd units |
+| `vpsdeploy deploy <target> [--build] [--config .deploy.yml]` | Build, check/bootstrap infra, stop target units & clean orphaned binaries, upload artifacts, run migrations, install/start & verify systemd units |
 | `vpsdeploy infra <target> [--check] [--config .deploy.yml]` | Inspect or bootstrap VPS infrastructure |
 | `vpsdeploy migrate <up\|down\|status\|force> [version] [--target <env>] [--dir ./migrations] [--env .env] [--steps N]` | Run or repair (`force <version>`) SQL migrations locally or remotely over SSH |
 | `vpsdeploy service <status\|logs\|restart\|stop> <target> [service] [--lines 100]` | Inspect or control deployed systemd services |
