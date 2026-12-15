@@ -77,8 +77,8 @@ Commands:
   infra <target> [--check] [--config path]    Check or bootstrap VPS infrastructure (Postgres, Redis, etc.)
   migrate <up|down|status|force> [version] [flags]
                                               Run SQL migrations locally or remotely (--target, --dir, --env, --steps)
-  service <status|logs|restart|stop> <target> [service] [--lines 100] [--config path]
-                                              Inspect or control deployed systemd services
+  service <check|status|logs|restart|stop> <target> [service] [--lines 100] [--config path]
+                                              Check health, inspect, or control deployed systemd services
   version                                     Print CLI version`)
 }
 
@@ -292,7 +292,7 @@ func runService(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	if len(pos) < 2 {
-		return errors.New("usage: vpsdeploy service <status|logs|restart|stop> <target> [service-name] [--lines 100]")
+		return errors.New("usage: vpsdeploy service <check|status|logs|restart|stop> <target> [service-name] [--lines 100]")
 	}
 	action := pos[0]
 	targetName := pos[1]

@@ -4,11 +4,13 @@
 
 ## Features
 
-- **Zero Docker overhead:** Native Linux `systemd` units with journald logging, restart policies, and environment file isolation.
+- **Zero Docker overhead:** Native Linux `systemd` units with journald logging, restart policies, `KillMode=control-group` / `SendSIGKILL=yes` cleanup, and environment file isolation.
 - **Universal `.deploy.yml` configuration:** Zero project-specific hardcoding; supports compiled binaries (`Go`, `Rust`) and interpreted/runtime apps (`Node.js`, `Python`).
 - **Concurrent multi-environment isolation:** Deploy `production` and `development` targets on the same VPS without stopping or clobbering sibling environments.
+- **Orphan cleanup & post-start health verification:** Automatically terminates orphaned processes still holding an uploaded binary path (including `(deleted)` binaries), resets failed systemd counters, verifies every deployed unit stays `active/running` with `NRestarts=0`, and dumps `systemctl status` + `journalctl` logs automatically if startup fails.
+- **Service health checks (`vpsdeploy service check`):** Pass/fail inspection of unit files, remote binaries, `.env` files, active systemd state, stale `(deleted)` binaries, and orphaned processes.
 - **Resilient infrastructure bootstrapping:** Checks and provisions PostgreSQL, Redis, Nginx, Caddy, and custom OS packages on Ubuntu/Debian (`apt-get`) and CentOS/RHEL/Rocky (`dnf`/`yum`). Existing PostgreSQL installations are automatically preserved.
-- **Built-in SQL migrations (`golang-migrate/v4`):** Supports both explicit `NNN_name.up.sql`/`NNN_name.down.sql` pairs and plain `NNN_name.sql` files, plus external migration commands (`npx prisma migrate deploy`, `alembic upgrade head`, etc.).
+- **Built-in SQL migrations (`golang-migrate/v4`):** Supports both explicit `NNN_name.up.sql`/`NNN_name.down.sql` pairs and plain `NNN_name.sql` files, local or remote (`--target`) execution, dirty-state recovery (`migrate force <version>`), plus external migration commands (`npx prisma migrate deploy`, `alembic upgrade head`, etc.).
 - **Library-ready packages:** Core packages (`config`, `sshutil`, `templates`, `infra`, `migrate`, `deploy`) live at the module root for reuse in custom Go tooling (including `//go:embed` `fs.FS` migration injection).
 
 ---
@@ -19,6 +21,13 @@
 
 ```bash
 go install github.com/FireSwitch-technology/vpsdeploy@latest
+```
+
+Or pin as a Go tool inside a Go 1.24+ project:
+
+```bash
+go get -tool github.com/FireSwitch-technology/vpsdeploy@latest
+# Run commands with: go tool vpsdeploy <command> ...
 ```
 
 Or build from source:
@@ -93,9 +102,11 @@ vpsdeploy infra production
 vpsdeploy deploy production --build
 ```
 
-5. Inspect logs or control services:
+5. Check service health, inspect logs, or control services:
 
 ```bash
+vpsdeploy service check production
+vpsdeploy service check production api
 vpsdeploy service status production
 vpsdeploy service logs production api --lines 100
 vpsdeploy service restart production worker
@@ -120,7 +131,8 @@ vpsdeploy migrate force 1 --target production   # clear dirty state at version 1
 | `vpsdeploy deploy <target> [--build] [--config .deploy.yml]` | Build, check/bootstrap infra, stop target units & clean orphaned binaries, upload artifacts, run migrations, install/start & verify systemd units |
 | `vpsdeploy infra <target> [--check] [--config .deploy.yml]` | Inspect or bootstrap VPS infrastructure |
 | `vpsdeploy migrate <up\|down\|status\|force> [version] [--target <env>] [--dir ./migrations] [--env .env] [--steps N]` | Run or repair (`force <version>`) SQL migrations locally or remotely over SSH |
-| `vpsdeploy service <status\|logs\|restart\|stop> <target> [service] [--lines 100]` | Inspect or control deployed systemd services |
+| `vpsdeploy service <check\|status\|logs\|restart\|stop> <target> [service] [--lines 100] [--config .deploy.yml]` | Check pass/fail health (unit, binary, env file, active state, stale/orphaned binaries) or inspect/control deployed systemd services |
+| `vpsdeploy version` | Print installed `vpsdeploy` version (automatically reads module tag from Go build info) |
 
 ---
 
@@ -255,10 +267,18 @@ If a SQL migration fails partway through, `golang-migrate` marks `schema_migrati
 
 > **Tip:** If your application binary runs its own database migrations internally on startup, omit the `migrations:` block or set `migrations.mode: "none"` in `.deploy.yml`.
 
+### Orphaned Processes, Stale Binaries & Service Health Checks
+- **Automatic cleanup on deploy:** After stopping a target's systemd units, `vpsdeploy deploy` scans `/proc/*/exe` for any lingering process running that service's exact uploaded binary path (including ` (deleted)` from a previous overwrite) and terminates it (`SIGTERM`, then `SIGKILL` after 5 seconds). Sibling environments (`production` vs `development`) and shared runtimes (`node`, `python3`) are never touched.
+- **Hardened systemd units & post-start verification:** Generated units set `KillMode=control-group` and `SendSIGKILL=yes`. After `systemctl start`, `vpsdeploy` waits 2 seconds and verifies each service is `active/running` with `NRestarts=0` and is not executing a `(deleted)` binary — failing loudly with `systemctl status` and `journalctl` output if a port conflict or startup crash occurs.
+- **On-demand health check:** Run `vpsdeploy service check <target> [service]` at any time to verify unit files, remote binaries, `.env` files, active systemd state, stale `(deleted)` binaries, and orphaned processes (exits non-zero if any service is unhealthy).
+
+### `Job for <unit>.service failed because of unavailable resources or another system error`
+This systemd error most commonly occurs when `EnvironmentFile=` in the generated unit points to a `remote_env_path` that does not exist on the VPS (for example, when `env_file` is omitted in `.deploy.yml` so no `.env` file was uploaded). Run `vpsdeploy service check <target>` or `vpsdeploy service status <target>` to verify, then set `env_file` in `.deploy.yml` or point `remote_env_path` to the existing env file on the server.
+
 ### Authentication Options
 `sshutil` resolves SSH credentials in order:
 1. Explicit `ssh_key` (with `~/` expansion and interactive passphrase prompt if encrypted; if the file does not exist, warns and falls back)
 2. Auto-discovered default SSH keys (`~/.ssh/id_ed25519`, `~/.ssh/id_ecdsa`, `~/.ssh/id_rsa`)
 3. Running `SSH_AUTH_SOCK` agent
-4. `ssh_password` in `.deploy.yml` or `SSH_PASSWORD` environment variable
+4. `ssh_password` in `.deploy.yml` or `SSH_PASSWORD` environment variable (supports both `password` and `keyboard-interactive` PAM auth)
 5. Hidden interactive terminal prompt (also used as fallback if key/agent authentication fails)

@@ -163,3 +163,82 @@ func TestParseSystemdShowAndValidateServiceHealth(t *testing.T) {
 		t.Fatal("expected failed service to fail validation")
 	}
 }
+
+func TestServiceBinaryPath(t *testing.T) {
+	target := &config.Target{RemoteBinDir: "/opt/myapp/bin"}
+
+	uploaded := &config.Service{
+		LocalArtifact: "./bin/api-dev",
+		ExecStart:     "/opt/myapp/bin/api-dev --port=8080",
+	}
+	if got := serviceBinaryPath(target, uploaded); got != "/opt/myapp/bin/api-dev" {
+		t.Errorf("uploaded serviceBinaryPath = %q", got)
+	}
+
+	uploadFalse := false
+	runtimeSvc := &config.Service{
+		Upload:    &uploadFalse,
+		ExecStart: "/usr/bin/node /opt/myapp/dist/server.js",
+	}
+	if got := serviceBinaryPath(target, runtimeSvc); got != "/usr/bin/node" {
+		t.Errorf("runtime serviceBinaryPath = %q", got)
+	}
+}
+
+func TestBuildServiceCheckCommand(t *testing.T) {
+	cmd := buildServiceCheckCommand("root", "myapp-api", "/opt/myapp/bin/api", "/opt/myapp/.env", true)
+	if !bytes.HasPrefix([]byte(cmd), []byte("sh -c ")) {
+		t.Errorf("expected sh -c for root, got %q", cmd)
+	}
+	if !bytes.Contains([]byte(cmd), []byte("CHECK_ORPHANS=1")) || !bytes.Contains([]byte(cmd), []byte("/opt/myapp/bin/api")) {
+		t.Errorf("unexpected check command: %q", cmd)
+	}
+
+	sudoCmd := buildServiceCheckCommand("deploy", "myapp-web", "/usr/bin/node", "/opt/myapp/.env", false)
+	if !bytes.HasPrefix([]byte(sudoCmd), []byte("sudo sh -c ")) || !bytes.Contains([]byte(sudoCmd), []byte("CHECK_ORPHANS=0")) {
+		t.Errorf("unexpected non-root check command: %q", sudoCmd)
+	}
+}
+
+func TestEvaluateServiceCheck(t *testing.T) {
+	healthyProps := parseSystemdShow(
+		"LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=2712\nNRestarts=1\n" +
+			"ActiveEnterTimestamp=Wed 2026-12-02 17:59:47 CET\nUnitFileFound=true\nEnvFileFound=true\n" +
+			"BinaryFound=true\nMainExe=/opt/myapp/bin/api\nOrphanPIDs=\n",
+	)
+	st := evaluateServiceCheck("api", "myapp-api", "/opt/myapp/bin/api", true, healthyProps)
+	if !st.Healthy || len(st.Issues) != 0 || st.NRestarts != 1 {
+		t.Fatalf("expected healthy service, got %+v", st)
+	}
+
+	unhealthyProps := parseSystemdShow(
+		"LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=0\n" +
+			"UnitFileFound=false\nEnvFileFound=false\nBinaryFound=false\n",
+	)
+	bad := evaluateServiceCheck("worker", "myapp-worker", "/opt/myapp/bin/worker", true, unhealthyProps)
+	if bad.Healthy {
+		t.Fatalf("expected unhealthy service, got %+v", bad)
+	}
+	for _, wantIssue := range []string{"unit=missing", "binary=missing", "env=missing", "state=inactive/dead"} {
+		found := false
+		for _, got := range bad.Issues {
+			if got == wantIssue {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected issue %q in %v", wantIssue, bad.Issues)
+		}
+	}
+
+	staleProps := parseSystemdShow(
+		"LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=100\nNRestarts=0\n" +
+			"UnitFileFound=true\nEnvFileFound=true\nBinaryFound=true\n" +
+			"MainExe=/opt/myapp/bin/api (deleted)\nOrphanPIDs=200,300\n",
+	)
+	stale := evaluateServiceCheck("api", "myapp-api", "/opt/myapp/bin/api", true, staleProps)
+	if stale.Healthy || !stale.StaleBinary || !reflect.DeepEqual(stale.OrphanPIDs, []string{"200", "300"}) {
+		t.Fatalf("expected stale binary + orphans to fail check, got %+v", stale)
+	}
+}
